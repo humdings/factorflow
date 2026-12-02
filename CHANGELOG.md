@@ -11,6 +11,13 @@ Public release of the engine. Tag `v0.1.0` when publishing. Until 1.0, names and
 
 ### Added
 
+- `Factor.winsorize(lower, upper)`, cross-sectional quantile clipping, with `mask` and `groupby`.
+- `Factor.clip(lo, hi)`, an elementwise clip. NaN stays missing.
+- `Factor.percentile_between(lo, hi)`, a filter on the ascending ordinal percentile.
+- `Factor.quantiles(n)`, equal-count buckets `0 .. n - 1`, plus `deciles()` and `quintiles()`.
+- `Factor.rank(method=...)`. The default stays `ordinal`. `average`, `min`, `max`, and `dense` assign one rank to tied values.
+- `Factor.isfinite()` and `Factor.isnan()`. `isnan` is the same term as `isnull`.
+- `min_periods` on the rolling methods. The default, and a count equal to the window, keep the strict window (any missing value makes the result missing).
 - `Factor.exp`, the natural exponential, on the same full-row path as `log`.
 - Rolling `median`, `quantile`, `skew`, `kurtosis`, `mad`, `count`, and `product`. A window that contains a NaN is NaN, same as the other rolling reductions. `quantile` takes a fraction in `[0, 1]`.
 - Cross-sectional `mean`, `sum`, `median`, `std`, `var`, `min`, `max`, `quantile`, `skew`, `kurtosis`, `mad`, `count`, and `product`. They take `mask` and `groupby`, leave missing values out of the group, and broadcast the statistic onto the assets that entered it. `std` and `var` are the sample versions (divisor `count - 1`), matching `rolling_std` and `zscore`.

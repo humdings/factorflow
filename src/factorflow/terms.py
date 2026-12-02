@@ -1,7 +1,7 @@
 """Terms: the immutable, hashable nodes of a factor graph.
 
 A term declares its ``inputs``, a ``window`` (how many rows of each input one output row
-needs) and how to compute. Three kinds, as in Zipline's Pipeline:
+needs) and how to compute. Three kinds:
 
 * :class:`Factor`, float64 (NaN = missing)
 * :class:`Filter`, bool (False = excluded)
@@ -192,6 +192,41 @@ def _fraction(q: float) -> float:
     if not math.isfinite(value) or value < 0.0 or value > 1.0:
         raise ValueError("quantile must be a fraction in [0, 1]")
     return value
+
+
+def _finite_scalar(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
+def _min_periods(w: int, min_periods: int | None) -> int | None:
+    """Return a skip count strictly below ``w``, or None for the strict window.
+
+    ``None`` and ``w`` both mean "every value in the window must be present",
+    which is the kernel the rolling methods call when this returns None.
+    """
+    if min_periods is None:
+        return None
+    if isinstance(min_periods, bool) or not isinstance(min_periods, int):
+        raise ValueError("min_periods must be an integer or None")
+    if min_periods < 1 or min_periods > w:
+        raise ValueError(f"min_periods must be between 1 and {w}")
+    if min_periods == w:
+        return None
+    return min_periods
+
+
+def _bins(n: int) -> int:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ValueError("n must be a positive integer")
+    return n
+
+
+_RANK_METHODS = frozenset({"ordinal", "average", "min", "max", "dense"})
 
 
 # ====================================================================== kinds
@@ -492,6 +527,28 @@ class Factor(Term):
         """
         return IsNull(self)
 
+    def isnan(self) -> Filter:
+        """Test for NaN.
+
+        Returns
+        -------
+        Filter
+            True where this factor is NaN. Infinities are not NaN, so this
+            matches :meth:`isnull`.
+        """
+        return IsNull(self)
+
+    def isfinite(self) -> Filter:
+        """Test for finite values.
+
+        Returns
+        -------
+        Filter
+            True where this factor is a finite number. NaN and either
+            infinity are False.
+        """
+        return IsFinite(self)
+
     def notnull(self) -> Filter:
         """Test for present values.
 
@@ -516,6 +573,31 @@ class Factor(Term):
             ``self`` with NaNs replaced by ``value``.
         """
         return FillNa(self, float(value))
+
+    def clip(self, lo: float, hi: float) -> Factor:
+        """Clip every value to ``[lo, hi]``.
+
+        Parameters
+        ----------
+        lo, hi : float
+            Inclusive bounds. ``lo`` must be less than or equal to ``hi``.
+            Both must be finite numbers.
+
+        Returns
+        -------
+        Factor
+            Values outside the interval are moved to the nearer bound.
+            NaN stays NaN. Infinities are clipped.
+
+        Raises
+        ------
+        ValueError
+            If a bound is not a finite number, or ``lo > hi``.
+        """
+        lower, upper = _finite_scalar("lo", lo), _finite_scalar("hi", hi)
+        if lower > upper:
+            raise ValueError("clip lo must be <= hi")
+        return Clip(self, lower, upper)
 
     # time series
     def shift(self, n: int = 1) -> Factor:
@@ -578,13 +660,20 @@ class Factor(Term):
         """
         return self / self.shift(n) - 1.0
 
-    def rolling_sum(self, w: int) -> Factor:
+    def rolling_sum(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling sum.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Minimum number of finite values required in the window. ``None``
+            (the default) keeps the strict rule: any missing value makes the
+            result missing. An integer from 1 to ``w`` uses only the finite
+            values, including the missing warmup before the window is full,
+            and returns missing when fewer than ``min_periods`` of them are
+            present. Passing ``w`` is the same rule as the default.
 
         Returns
         -------
@@ -594,17 +683,20 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "sum")
+        return Rolling(self, w, "sum", min_periods=min_periods)
 
-    def rolling_mean(self, w: int) -> Factor:
+    def rolling_mean(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling mean.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. ``None`` requires a complete window.
+            An integer averages the finite values once that many are present.
 
         Returns
         -------
@@ -614,57 +706,70 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "mean")
+        return Rolling(self, w, "mean", min_periods=min_periods)
 
-    def rolling_var(self, w: int) -> Factor:
+    def rolling_var(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling sample variance.
 
         Parameters
         ----------
         w : int
-            Window length in bars. Must be at least 2. Divisor is ``w - 1``.
+            Window length in bars. Must be at least 2. Divisor is ``count - 1``
+            of the values that enter. With the default ``min_periods`` that
+            count is ``w``.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. A variance still needs two finite
+            values, so a smaller ``min_periods`` does not invent one.
 
         Returns
         -------
         Factor
-            NaN when the window contains a NaN.
+            NaN when the window contains a NaN, unless ``min_periods`` allows
+            the finite subset.
 
         Raises
         ------
         ValueError
-            If ``w < 2``.
+            If ``w < 2``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "var")
+        return Rolling(self, w, "var", min_periods=min_periods)
 
-    def rolling_std(self, w: int) -> Factor:
+    def rolling_std(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling sample standard deviation.
 
         Parameters
         ----------
         w : int
-            Window length in bars. Must be at least 2. Divisor is ``w - 1``.
+            Window length in bars. Must be at least 2. Divisor is ``count - 1``
+            of the values that enter.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_var`.
 
         Returns
         -------
         Factor
-            NaN when the window contains a NaN.
+            NaN when the window contains a NaN, unless ``min_periods`` allows
+            the finite subset.
 
         Raises
         ------
         ValueError
-            If ``w < 2``.
+            If ``w < 2``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "std")
+        return Rolling(self, w, "std", min_periods=min_periods)
 
-    def rolling_min(self, w: int) -> Factor:
+    def rolling_min(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling minimum.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer takes the minimum of
+            the finite values.
 
         Returns
         -------
@@ -674,17 +779,20 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "min")
+        return Rolling(self, w, "min", min_periods=min_periods)
 
-    def rolling_max(self, w: int) -> Factor:
+    def rolling_max(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling maximum.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer takes the maximum of
+            the finite values.
 
         Returns
         -------
@@ -694,17 +802,20 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "max")
+        return Rolling(self, w, "max", min_periods=min_periods)
 
-    def rolling_median(self, w: int) -> Factor:
+    def rolling_median(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling median.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer takes the median of
+            the finite values. An even count averages the two central ones.
 
         Returns
         -------
@@ -714,11 +825,11 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "median")
+        return Rolling(self, w, "median", min_periods=min_periods)
 
-    def rolling_quantile(self, w: int, q: float) -> Factor:
+    def rolling_quantile(self, w: int, q: float, *, min_periods: int | None = None) -> Factor:
         """Return a rolling quantile.
 
         Parameters
@@ -728,6 +839,9 @@ class Factor(Term):
         q : float
             Fraction in ``[0, 1]``. ``0`` is the minimum, ``1`` is the maximum,
             and ``0.5`` is the median. A percentile is this fraction times 100.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer takes the quantile of
+            the finite values.
 
         Returns
         -------
@@ -737,17 +851,21 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1`` or ``q`` is outside ``[0, 1]``.
+            If ``w < 1``, ``q`` is outside ``[0, 1]``, or ``min_periods`` is
+            not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "quantile", _fraction(q))
+        return Rolling(self, w, "quantile", _fraction(q), min_periods=min_periods)
 
-    def rolling_skew(self, w: int) -> Factor:
+    def rolling_skew(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling bias-adjusted skewness.
 
         Parameters
         ----------
         w : int
             Window length in bars. Must be at least 3. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. Skewness still needs three finite
+            values. The adjustment uses that count, not ``w``.
 
         Returns
         -------
@@ -757,17 +875,20 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 3``.
+            If ``w < 3``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "skew")
+        return Rolling(self, w, "skew", min_periods=min_periods)
 
-    def rolling_kurtosis(self, w: int) -> Factor:
+    def rolling_kurtosis(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling bias-adjusted excess kurtosis.
 
         Parameters
         ----------
         w : int
             Window length in bars. Must be at least 4. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. Kurtosis still needs four finite
+            values. The adjustment uses that count, not ``w``.
 
         Returns
         -------
@@ -777,17 +898,19 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 4``.
+            If ``w < 4``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "kurtosis")
+        return Rolling(self, w, "kurtosis", min_periods=min_periods)
 
-    def rolling_mad(self, w: int) -> Factor:
+    def rolling_mad(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling median absolute deviation.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer uses the finite values.
 
         Returns
         -------
@@ -797,39 +920,46 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "mad")
+        return Rolling(self, w, "mad", min_periods=min_periods)
 
-    def rolling_count(self, w: int) -> Factor:
+    def rolling_count(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the window length when the window is complete.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. ``None`` returns the float ``w``
+            or NaN. An integer returns the number of finite values when that
+            number is at least ``min_periods``, otherwise NaN.
 
         Returns
         -------
         Factor
             The float ``w`` when every value in the window is finite, otherwise
-            NaN. A missing bar inside the window does not reduce the count; it
-            makes the result missing, the same rule as the other rolling reductions.
+            NaN, unless ``min_periods`` is set. A missing bar inside the default
+            window does not reduce the count; it makes the result missing.
 
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "count")
+        return Rolling(self, w, "count", min_periods=min_periods)
 
-    def rolling_product(self, w: int) -> Factor:
+    def rolling_product(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling product.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer multiplies the finite
+            values, oldest to newest.
 
         Returns
         -------
@@ -839,31 +969,36 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "product")
+        return Rolling(self, w, "product", min_periods=min_periods)
 
-    def ts_rank(self, w: int) -> Factor:
+    def ts_rank(self, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the time-series rank of the current value inside the window.
 
         Parameters
         ----------
         w : int
             Window length in bars (rows), not calendar time. A window that contains a NaN is NaN.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer ranks the newest value
+            among the finite ones and divides by that count. A missing newest
+            value is missing.
 
         Returns
         -------
         Factor
-            Fraction of the window less than or equal to the newest value, in ``(1/w, ..., 1)``.
+            Fraction of the values in the window less than or equal to the newest
+            value. With the default this is in ``(1/w, ..., 1)``.
 
         Raises
         ------
         ValueError
-            If ``w < 1``.
+            If ``w < 1``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling(self, w, "tsrank")
+        return Rolling(self, w, "tsrank", min_periods=min_periods)
 
-    def rolling_cov(self, other: Factor, w: int) -> Factor:
+    def rolling_cov(self, other: Factor, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling sample covariance with ``other``.
 
         Parameters
@@ -872,20 +1007,24 @@ class Factor(Term):
             The other series, paired asset by asset.
         w : int
             Window length in bars. Must be at least 2.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_sum`. An integer uses rows where both
+            series are finite. Covariance still needs two such rows.
 
         Returns
         -------
         Factor
-            Covariance. NaN if either window contains a NaN.
+            Covariance. NaN if either window contains a NaN, unless
+            ``min_periods`` allows the pairwise-complete rows.
 
         Raises
         ------
         ValueError
-            If ``w < 2``.
+            If ``w < 2``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling2(self, other, w, "cov")
+        return Rolling2(self, other, w, "cov", min_periods=min_periods)
 
-    def rolling_corr(self, other: Factor, w: int) -> Factor:
+    def rolling_corr(self, other: Factor, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling Pearson correlation with ``other``.
 
         Parameters
@@ -894,20 +1033,24 @@ class Factor(Term):
             The other series, paired asset by asset.
         w : int
             Window length in bars. Must be at least 2.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_cov`. Both standard deviations are
+            taken on the same pairwise-complete rows.
 
         Returns
         -------
         Factor
-            Correlation in ``[-1, 1]``. NaN if a window is constant or contains a NaN.
+            Correlation in ``[-1, 1]``. NaN if a window is constant or contains a NaN,
+            unless ``min_periods`` allows the pairwise-complete rows.
 
         Raises
         ------
         ValueError
-            If ``w < 2``.
+            If ``w < 2``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling2(self, other, w, "corr")
+        return Rolling2(self, other, w, "corr", min_periods=min_periods)
 
-    def rolling_beta(self, market: Factor, w: int) -> Factor:
+    def rolling_beta(self, market: Factor, w: int, *, min_periods: int | None = None) -> Factor:
         """Return the rolling regression slope on ``market``.
 
         Parameters
@@ -916,6 +1059,10 @@ class Factor(Term):
             The independent series. Usually a market return broadcast to every asset.
         w : int
             Window length in bars. Must be at least 2.
+        min_periods : int or None, optional
+            Same rule as :meth:`rolling_cov`. ``None`` is the ratio of the two
+            strict windows. An integer fits the slope on rows where both series
+            are finite.
 
         Returns
         -------
@@ -925,9 +1072,11 @@ class Factor(Term):
         Raises
         ------
         ValueError
-            If ``w < 2``.
+            If ``w < 2``, or ``min_periods`` is not an integer in ``1 .. w``.
         """
-        return Rolling2(self, market, w, "cov") / Rolling(market, w, "var")
+        if min_periods is None or _min_periods(w, min_periods) is None:
+            return Rolling2(self, market, w, "cov") / Rolling(market, w, "var")
+        return Rolling2(self, market, w, "beta", min_periods=min_periods)
 
     def ewm_mean(self, halflife: float) -> Factor:
         """Return the exponentially weighted mean.
@@ -1016,7 +1165,12 @@ class Factor(Term):
 
     # cross-sectional
     def rank(
-        self, *, mask: Filter | None = None, groupby: Classifier | None = None, ascending: bool = True
+        self,
+        *,
+        mask: Filter | None = None,
+        groupby: Classifier | None = None,
+        ascending: bool = True,
+        method: str = "ordinal",
     ) -> Factor:
         """Rank across assets on this bar.
 
@@ -1028,13 +1182,28 @@ class Factor(Term):
             Group codes. ``None`` is one group. ``-1`` is missing and is dropped. Default is ``None``.
         ascending : bool, optional
             ``True`` gives rank 1 to the smallest value. Default is ``True``.
+        method : str, optional
+            ``ordinal`` (the default) gives tied values distinct ranks and
+            breaks the tie by column order, so existing results do not change.
+            ``average``, ``min``, and ``max`` give every tied value the mean,
+            lowest, or highest of those ordinal ranks. ``dense`` numbers the
+            distinct values 1, 2, 3, ... with no gaps.
 
         Returns
         -------
         Factor
-            Ranks ``1 .. k`` inside each group. Ties break by column order.
+            Ranks inside each group. The default is ``1 .. k`` with ties broken
+            by column order.
+
+        Raises
+        ------
+        ValueError
+            If ``method`` is not one of ``ordinal``, ``average``, ``min``,
+            ``max``, or ``dense``.
         """
-        return CrossSection(self, "rank", mask, groupby, ascending)
+        if method not in _RANK_METHODS:
+            raise ValueError("rank method must be 'ordinal', 'average', 'min', 'max', or 'dense'")
+        return CrossSection(self, "rank", mask, groupby, ascending, method=method)
 
     def zscore(self, *, mask: Filter | None = None, groupby: Classifier | None = None) -> Factor:
         """Standardize across assets on this bar.
@@ -1307,6 +1476,145 @@ class Factor(Term):
             The product of the eligible values, in column order. Overflow is inf.
         """
         return CrossSection(self, "product", mask, groupby)
+
+    def winsorize(
+        self,
+        lower: float,
+        upper: float,
+        *,
+        mask: Filter | None = None,
+        groupby: Classifier | None = None,
+    ) -> Factor:
+        """Clip each asset to the cross-sectional quantiles.
+
+        Parameters
+        ----------
+        lower, upper : float
+            Quantile fractions in ``[0, 1]``. ``lower`` must be less than or
+            equal to ``upper``. ``0`` is the group minimum and ``1`` is the
+            group maximum. Interpolation is linear, the same rule as
+            :meth:`quantile`.
+        mask : Filter or None, optional
+            Who is eligible. ``None`` uses every finite value. Default is ``None``.
+        groupby : Classifier or None, optional
+            Group codes. ``None`` is one group. ``-1`` is missing and is dropped. Default is ``None``.
+
+        Returns
+        -------
+        Factor
+            Each eligible asset, clipped to the group's ``[lower, upper]``
+            quantiles. Assets that do not enter the group are NaN.
+
+        Raises
+        ------
+        ValueError
+            If a bound is outside ``[0, 1]``, or ``lower > upper``.
+        """
+        lo, hi = _fraction(lower), _fraction(upper)
+        if lo > hi:
+            raise ValueError("winsorize lower bound must be <= upper bound")
+        return CrossSection(self, "winsorize", mask, groupby, bounds=(lo, hi))
+
+    def percentile_between(
+        self,
+        lo: float,
+        hi: float,
+        *,
+        mask: Filter | None = None,
+        groupby: Classifier | None = None,
+    ) -> Filter:
+        """Keep assets whose percentile rank is inside ``[lo, hi]``.
+
+        Parameters
+        ----------
+        lo, hi : float
+            Inclusive bounds, fractions in ``[0, 1]``. ``lo`` must be less than
+            or equal to ``hi``. A percentile of 10 is the fraction ``0.10``.
+        mask : Filter or None, optional
+            Who is eligible. ``None`` uses every finite value. Default is ``None``.
+        groupby : Classifier or None, optional
+            Group codes. ``None`` is one group. ``-1`` is missing and is dropped. Default is ``None``.
+
+        Returns
+        -------
+        Filter
+            True where the asset was ranked and ``lo <= rank / count <= hi``.
+            The rank is the ascending ordinal rank (ties break by column order),
+            and ``count`` is the size of the group, so the smallest asset is
+            ``1 / count`` and the largest is 1. Everyone else is False.
+
+        Raises
+        ------
+        ValueError
+            If a bound is outside ``[0, 1]``, or ``lo > hi``.
+        """
+        lower, upper = _fraction(lo), _fraction(hi)
+        if lower > upper:
+            raise ValueError("percentile_between lo must be <= hi")
+        return PercentileBetween(self, lower, upper, mask, groupby)
+
+    def quantiles(
+        self, n: int, *, mask: Filter | None = None, groupby: Classifier | None = None
+    ) -> Classifier:
+        """Label assets with equal-count buckets.
+
+        Parameters
+        ----------
+        n : int
+            Number of buckets, at least 1. Codes are ``0 .. n - 1``.
+        mask : Filter or None, optional
+            Who is eligible. ``None`` uses every finite value. Default is ``None``.
+        groupby : Classifier or None, optional
+            Group codes. ``None`` is one group. ``-1`` is missing and is dropped. Default is ``None``.
+
+        Returns
+        -------
+        Classifier
+            Bucket of each eligible asset. The lowest values are 0. The cut is
+            ``(ordinal_rank - 1) * n // count``, so a tie follows ordinal rank
+            (the earlier column gets the lower bucket). A group smaller than
+            ``n`` leaves some codes unused. Assets that do not enter are ``-1``.
+
+        Raises
+        ------
+        ValueError
+            If ``n`` is not a positive integer.
+        """
+        return Quantiles(self, _bins(n), mask, groupby)
+
+    def deciles(self, *, mask: Filter | None = None, groupby: Classifier | None = None) -> Classifier:
+        """Label assets with ten equal-count buckets.
+
+        Parameters
+        ----------
+        mask : Filter or None, optional
+            Who is eligible. ``None`` uses every finite value. Default is ``None``.
+        groupby : Classifier or None, optional
+            Group codes. ``None`` is one group. ``-1`` is missing and is dropped. Default is ``None``.
+
+        Returns
+        -------
+        Classifier
+            :meth:`quantiles` with ``n = 10``.
+        """
+        return self.quantiles(10, mask=mask, groupby=groupby)
+
+    def quintiles(self, *, mask: Filter | None = None, groupby: Classifier | None = None) -> Classifier:
+        """Label assets with five equal-count buckets.
+
+        Parameters
+        ----------
+        mask : Filter or None, optional
+            Who is eligible. ``None`` uses every finite value. Default is ``None``.
+        groupby : Classifier or None, optional
+            Group codes. ``None`` is one group. ``-1`` is missing and is dropped. Default is ``None``.
+
+        Returns
+        -------
+        Classifier
+            :meth:`quantiles` with ``n = 5``.
+        """
+        return self.quantiles(5, mask=mask, groupby=groupby)
 
     def top(self, n: int, *, mask: Filter | None = None, groupby: Classifier | None = None) -> Filter:
         """Keep the ``n`` largest values.
@@ -1834,6 +2142,42 @@ class FillNa(Factor):
         return np.where(np.isnan(x), self.value, x)
 
 
+class Clip(Factor):
+    """Elementwise clip. Built by :meth:`Factor.clip`."""
+
+    def __init__(self, a: Factor, lo: float, hi: float):
+        """Store the input and the inclusive bounds.
+
+        Parameters
+        ----------
+        a : Factor
+            The input.
+        lo, hi : float
+            Inclusive bounds, with ``lo <= hi``.
+        """
+        self.inputs, self.params = (a,), (lo, hi)
+        self.lo, self.hi = lo, hi
+
+    __hash__ = Term.__hash__
+
+    def compute(self, blocks, prev=None):
+        """Clip the input.
+
+        Parameters
+        ----------
+        blocks : sequence of ndarray
+            The factor.
+        prev : ndarray or None
+            Ignored.
+
+        Returns
+        -------
+        ndarray
+            Values outside ``[lo, hi]`` moved to the nearer bound. NaN stays NaN.
+        """
+        return np.clip(blocks[0], self.lo, self.hi)
+
+
 class Where(_Elementwise, Factor):
     """Conditional choice. Built by :func:`where`."""
 
@@ -2052,6 +2396,39 @@ class IsNull(Filter):
         return np.isnan(blocks[0])
 
 
+class IsFinite(Filter):
+    """Finite-value test. Built by :meth:`Factor.isfinite`."""
+
+    def __init__(self, a: Factor):
+        """Store the factor to test.
+
+        Parameters
+        ----------
+        a : Factor
+            The input.
+        """
+        self.inputs = (a,)
+
+    __hash__ = Term.__hash__
+
+    def compute(self, blocks, prev=None):
+        """Test for a finite number.
+
+        Parameters
+        ----------
+        blocks : sequence of ndarray
+            The factor.
+        prev : ndarray or None
+            Ignored.
+
+        Returns
+        -------
+        ndarray of bool
+            True where the input is finite. NaN and either infinity are False.
+        """
+        return np.isfinite(blocks[0])
+
+
 class ClassifierEq(Filter):
     """Membership test. Built by :meth:`Classifier.eq` and :meth:`Classifier.isnull`."""
 
@@ -2123,7 +2500,7 @@ _CROSS = {
 class Rolling(Factor):
     """A one-input rolling window. Built by the ``rolling_*`` and :meth:`Factor.ts_rank` methods."""
 
-    def __init__(self, a: Factor, w: int, how: str, q: float | None = None):
+    def __init__(self, a: Factor, w: int, how: str, q: float | None = None, min_periods: int | None = None):
         """Store the input, the window, and which reduction to run.
 
         Parameters
@@ -2138,23 +2515,29 @@ class Rolling(Factor):
             ``count``, ``product``, ``tsrank``.
         q : float or None, optional
             Quantile fraction. Required when ``how`` is ``quantile``.
+        min_periods : int or None, optional
+            Skip count. ``None`` and ``w`` keep the strict window. Stored only
+            when it is strictly below ``w``, so the default term is unchanged.
 
         Raises
         ------
         ValueError
-            If ``w`` is below the minimum for ``how``, or a quantile is missing.
+            If ``w`` is below the minimum for ``how``, a quantile is missing,
+            or ``min_periods`` is out of range.
         """
         need = _ROLLING_MIN.get(how, 1)
         if w < need:
             raise ValueError(f"rolling_{how} needs a window >= {need}")
+        mp = _min_periods(int(w), min_periods)
         if how == "quantile":
             if q is None:
                 raise ValueError("rolling_quantile needs a quantile")
             q = float(q)
-            self.params = (how, q)
+            self.params = (how, q) if mp is None else (how, q, mp)
         else:
-            self.params = (how,)
+            self.params = (how,) if mp is None else (how, mp)
         self.inputs, self.window, self.how, self.q = (a,), int(w), how, q
+        self.min_periods = mp
 
     __hash__ = Term.__hash__
 
@@ -2173,6 +2556,12 @@ class Rolling(Factor):
         ndarray of shape (T_in - w + 1, N)
             The reduction. Same function batch and live call.
         """
+        if self.min_periods is not None:
+            if self.how == "quantile":
+                if self.q is None:  # pragma: no cover - the constructor rejects this
+                    raise ValueError("rolling_quantile needs a quantile")
+                return K.wapply(blocks[0], self.window, "quantile", self.min_periods, self.q)
+            return K.wapply(blocks[0], self.window, self.how, self.min_periods)
         if self.how == "quantile":
             if self.q is None:  # pragma: no cover - the constructor rejects this
                 raise ValueError("rolling_quantile needs a quantile")
@@ -2183,7 +2572,7 @@ class Rolling(Factor):
 class Rolling2(Factor):
     """A two-input rolling window: covariance or correlation."""
 
-    def __init__(self, a: Factor, b: Factor, w: int, how: str):
+    def __init__(self, a: Factor, b: Factor, w: int, how: str, min_periods: int | None = None):
         """Store the pair and the window.
 
         Parameters
@@ -2195,16 +2584,21 @@ class Rolling2(Factor):
         w : int
             Window length in bars.
         how : str
-            ``cov`` or ``corr``.
+            ``cov``, ``corr``, or ``beta``.
+        min_periods : int or None, optional
+            Skip count for pairwise-complete rows. ``None`` keeps the strict
+            window and is not stored, so the default term is unchanged.
 
         Raises
         ------
         ValueError
-            If ``w < 2``.
+            If ``w < 2``, or ``min_periods`` is out of range.
         """
         if w < 2:
             raise ValueError("a two-input rolling window must be >= 2")
-        self.inputs, self.window, self.params, self.how = (a, b), int(w), (how,), how
+        mp = _min_periods(int(w), min_periods)
+        self.inputs, self.window, self.how, self.min_periods = (a, b), int(w), how, mp
+        self.params = (how,) if mp is None else (how, mp)
 
     __hash__ = Term.__hash__
 
@@ -2223,6 +2617,8 @@ class Rolling2(Factor):
         ndarray
             Covariance or correlation, shape ``(T_in - w + 1, N)``.
         """
+        if self.min_periods is not None:
+            return K.wapply2(blocks[0], blocks[1], self.window, self.how, self.min_periods)
         fn = K.wcov if self.how == "cov" else K.wcorr
         return fn(blocks[0], blocks[1], self.window)
 
@@ -2467,6 +2863,9 @@ class CrossSection(Factor):
         groupby: Classifier | None,
         ascending: bool = True,
         q: float | None = None,
+        *,
+        bounds: tuple[float, float] | None = None,
+        method: str = "ordinal",
     ):
         """Bind the reduction and the optional mask and groups.
 
@@ -2475,8 +2874,8 @@ class CrossSection(Factor):
         a : Factor
             Values to reduce.
         how : str
-            ``rank``, ``zscore``, ``demean``, or a broadcast statistic such as
-            ``mean``, ``median``, or ``quantile``.
+            ``rank``, ``zscore``, ``demean``, ``winsorize``, or a broadcast
+            statistic such as ``mean``, ``median``, or ``quantile``.
         mask : Filter or None
             Who is eligible.
         groupby : Classifier or None
@@ -2485,8 +2884,14 @@ class CrossSection(Factor):
             Rank direction. Ignored except by rank. Default is ``True``.
         q : float or None, optional
             Quantile fraction when ``how`` is ``quantile``.
+        bounds : tuple of float or None, optional
+            ``(lower, upper)`` quantile fractions when ``how`` is ``winsorize``.
+        method : str, optional
+            Rank method. Ignored except by rank. ``ordinal`` is omitted from
+            the identity so the default rank term does not change.
         """
         self.how, self.ascending, self.q = how, ascending, q
+        self.bounds, self.method = bounds, method
         self.has_mask, self.has_groups = mask is not None, groupby is not None
         ins: list[Term] = [a]
         if mask is not None:
@@ -2494,7 +2899,10 @@ class CrossSection(Factor):
         if groupby is not None:
             ins.append(groupby)
         self.inputs = tuple(ins)
-        self.params = (how, ascending, self.has_mask, self.has_groups, q)
+        extra: object = q if bounds is None else bounds
+        self.params = (how, ascending, self.has_mask, self.has_groups, extra)
+        if method != "ordinal":
+            self.params = (*self.params, method)
 
     __hash__ = Term.__hash__
 
@@ -2518,7 +2926,7 @@ class CrossSection(Factor):
         mask = next(it) if self.has_mask else None
         groups = next(it) if self.has_groups else None
         if self.how == "rank":
-            return K.cs_rank(v, mask, groups, self.ascending)
+            return K.cs_rank(v, mask, groups, self.ascending, self.method)
         if self.how == "zscore":
             return K.cs_zscore(v, mask, groups)
         if self.how == "demean":
@@ -2527,4 +2935,115 @@ class CrossSection(Factor):
             if self.q is None:  # pragma: no cover - the constructor stores a fraction
                 raise ValueError("quantile needs a fraction")
             return K.cs_quantile(v, mask, groups, self.q)
+        if self.how == "winsorize":
+            if self.bounds is None:  # pragma: no cover - winsorize always passes bounds
+                raise ValueError("winsorize needs bounds")
+            return K.cs_winsorize(v, mask, groups, self.bounds[0], self.bounds[1])
         return _CROSS[self.how](v, mask, groups)
+
+
+def _masked_inputs(a: Term, mask: Filter | None, groupby: Classifier | None) -> tuple[Term, ...]:
+    ins: list[Term] = [a]
+    if mask is not None:
+        ins.append(mask)
+    if groupby is not None:
+        ins.append(groupby)
+    return tuple(ins)
+
+
+class PercentileBetween(Filter):
+    """A cross-sectional percentile screen. Built by :meth:`Factor.percentile_between`."""
+
+    rowwise = True
+    columnwise = False
+
+    def __init__(self, a: Factor, lo: float, hi: float, mask: Filter | None, groupby: Classifier | None):
+        """Bind the factor, the inclusive bounds, and the optional mask and groups.
+
+        Parameters
+        ----------
+        a : Factor
+            Values to rank.
+        lo, hi : float
+            Inclusive percentile bounds, fractions in ``[0, 1]``.
+        mask : Filter or None
+            Who is eligible.
+        groupby : Classifier or None
+            Group codes.
+        """
+        self.lo, self.hi = lo, hi
+        self.has_mask, self.has_groups = mask is not None, groupby is not None
+        self.inputs = _masked_inputs(a, mask, groupby)
+        self.params = (lo, hi, self.has_mask, self.has_groups)
+
+    __hash__ = Term.__hash__
+
+    def compute_row(self, rows, prev):
+        """Screen one cross-section.
+
+        Parameters
+        ----------
+        rows : sequence of ndarray
+            Value, then the mask if any, then the groups if any.
+        prev : ndarray or None
+            Ignored.
+
+        Returns
+        -------
+        ndarray of bool, shape (N,)
+            True where the percentile rank is inside the bounds.
+        """
+        it = iter(r[-1] for r in rows)
+        v = next(it)
+        mask = next(it) if self.has_mask else None
+        groups = next(it) if self.has_groups else None
+        return K.cs_percentile_between(v, mask, groups, self.lo, self.hi)
+
+
+class Quantiles(Classifier):
+    """Equal-count buckets. Built by :meth:`Factor.quantiles`."""
+
+    rowwise = True
+    columnwise = False
+
+    def __init__(self, a: Factor, n: int, mask: Filter | None, groupby: Classifier | None):
+        """Bind the factor, the bucket count, and the optional mask and groups.
+
+        Parameters
+        ----------
+        a : Factor
+            Values to label.
+        n : int
+            Number of buckets. Codes run from 0 through ``n - 1``.
+        mask : Filter or None
+            Who is eligible.
+        groupby : Classifier or None
+            Group codes.
+        """
+        self.n = n
+        self.has_mask, self.has_groups = mask is not None, groupby is not None
+        self.inputs = _masked_inputs(a, mask, groupby)
+        self.params = (n, self.has_mask, self.has_groups)
+
+    __hash__ = Term.__hash__
+
+    def compute_row(self, rows, prev):
+        """Label one cross-section.
+
+        Parameters
+        ----------
+        rows : sequence of ndarray
+            Value, then the mask if any, then the groups if any.
+        prev : ndarray or None
+            Ignored.
+
+        Returns
+        -------
+        ndarray of int64, shape (N,)
+            Bucket codes. Assets that do not enter the group are ``-1``.
+        """
+        it = iter(r[-1] for r in rows)
+        v = next(it)
+        mask = next(it) if self.has_mask else None
+        groups = next(it) if self.has_groups else None
+        return K.cs_quantile_labels(v, mask, groups, self.n)
