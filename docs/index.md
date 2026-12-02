@@ -10,6 +10,7 @@ Install and the worked examples are in the repository [README](https://github.co
 This site is the API reference generated from the NumPy-style docstrings.
 
 - [Bars and time](BARS.md) covers clock bars, event bars, and as-of sampling.
+- [Performance](PERFORMANCE.md) records batch throughput, live latency, and memory.
 - [API reference](api.md) is generated from the source.
 
 Build it locally with the `docs` extra:
