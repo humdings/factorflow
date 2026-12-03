@@ -37,6 +37,8 @@ pytest
 ruff check .
 ruff format --check .
 pyright
+python examples/factors.py
+python examples/bars.py
 python examples/quickstart.py
 ```
 
@@ -54,8 +56,13 @@ live row matches `BatchEngine` on the same inputs. Hypothesis tests in `tests/` 
 
 ## Examples
 
-`examples/quickstart.py` is synthetic and has to keep running. If you change the README
-quickstart, change that file to match: the test suite checks that the README embeds it.
+`examples/factors.py` and `examples/bars.py` are the README listings. Both are synthetic
+and have to keep running. If you change a listing, change that file to match: the test
+suite checks that the README embeds the file and the output of running it.
+
+`examples/quickstart.py` is the longer synthetic walk (a custom factor, the live engine,
+and an exchange calendar). It has to keep running. It is linked from the README and is
+not pasted there.
 
 `examples/demo.ipynb` walks through `factorflow.sim` and draws plots. Re-execute it when you
 change the simulator or the notebook:
