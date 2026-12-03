@@ -11,7 +11,9 @@ identical to the same row in batch.
 Cross-sectional kernels take one row ``(n,)`` and are applied row by row in batch, so the
 same argument holds.
 
-NaN policy: a time-series window containing any NaN yields NaN (Pipeline semantics).
+NaN policy: a time-series window containing any NaN yields NaN. A rolling
+method given ``min_periods`` below the window length skips NaNs instead, and
+a window with no NaNs still matches the strict kernel.
 Cross-sectional kernels drop NaN, a false mask, and group codes below 0, then
 broadcast the group statistic back onto the assets that entered it. Recursive
 kernels (exponentially weighted, cumulative) keep the previous value when the
@@ -21,6 +23,7 @@ new observation is NaN, and start at the first finite observation.
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 
@@ -658,6 +661,276 @@ def wprod(x: np.ndarray, w: int) -> np.ndarray:
     return acc
 
 
+def _sum_and_count(x: np.ndarray, w: int) -> tuple[np.ndarray, np.ndarray]:
+    """Left-to-right sum of the finite values in each window, and how many there were."""
+    views = _views(x, w)
+    present = ~np.isnan(views[0])
+    acc = np.where(present, views[0], 0.0)
+    count = present.astype(F64)
+    for k in range(1, w):
+        here = ~np.isnan(views[k])
+        acc = acc + np.where(here, views[k], 0.0)
+        count = count + here
+    return acc, count
+
+
+def _blend(strict: np.ndarray, relaxed: np.ndarray, count: np.ndarray, min_periods: int) -> np.ndarray:
+    """Keep the strict window wherever it is not NaN, so a complete window does not change.
+
+    A complete window (no missing values) is copied from ``strict``, which is the
+    kernel the default ``min_periods`` uses. A window that skipped missing values
+    takes ``relaxed``, then anything short of ``min_periods`` finite values becomes NaN.
+    """
+    out = np.array(relaxed, dtype=F64, copy=True)
+    np.copyto(out, strict, where=~np.isnan(strict))
+    out[count < min_periods] = np.nan
+    return out
+
+
+def _centered_powers(x: np.ndarray, w: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return sums of centered powers over the finite values in each window."""
+    views = _views(x, w)
+    acc, count = _sum_and_count(x, w)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        mean = acc / count
+        present = ~np.isnan(views[0])
+        d = np.where(present, views[0] - mean, 0.0)
+        d2 = d * d
+        s2 = np.array(d2, dtype=F64, copy=True)
+        s3 = d2 * d
+        s4 = d2 * d2
+        for k in range(1, w):
+            present = ~np.isnan(views[k])
+            d = np.where(present, views[k] - mean, 0.0)
+            d2 = d * d
+            s2 = s2 + d2
+            s3 = s3 + d2 * d
+            s4 = s4 + d2 * d2
+    return s2, s3, s4, count
+
+
+def _skew_array(sum2: np.ndarray, sum3: np.ndarray, n: np.ndarray) -> np.ndarray:
+    """Bias-adjusted skewness when each window has its own count ``n``."""
+    n = np.asarray(n, dtype=F64)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        m2 = sum2 / n
+        m3 = sum3 / n
+        out = np.sqrt(n * (n - 1.0)) / (n - 2.0) * (m3 / (m2**1.5))
+    out = np.asarray(out, dtype=F64)
+    out[~((m2 > 0) & (n >= 3))] = np.nan
+    return out
+
+
+def _kurtosis_array(sum2: np.ndarray, sum4: np.ndarray, n: np.ndarray) -> np.ndarray:
+    """Bias-adjusted excess kurtosis when each window has its own count ``n``."""
+    n = np.asarray(n, dtype=F64)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        m2 = sum2 / n
+        m4 = sum4 / n
+        g2 = m4 / (m2**2) - 3.0
+        out = ((n - 1.0) / ((n - 2.0) * (n - 3.0))) * ((n + 1.0) * g2 + 6.0)
+    out = np.asarray(out, dtype=F64)
+    out[~((m2 > 0) & (n >= 4))] = np.nan
+    return out
+
+
+def _nan_reduce(stacked: np.ndarray, fn) -> np.ndarray:
+    """Apply ``fn`` while silencing the warning from an all-missing window."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            return np.asarray(fn(stacked), dtype=F64)
+
+
+def wapply(x: np.ndarray, w: int, how: str, min_periods: int, q: float = 0.5) -> np.ndarray:
+    """Reduce each window using its finite values.
+
+    Parameters
+    ----------
+    x : ndarray of shape (T, N)
+        Input values. A NaN is missing and is left out of the reduction.
+    w : int
+        Window length in bars. The result still has ``T - w + 1`` rows, so the
+        leading warmup is a window that starts with missing pads.
+    how : str
+        ``sum``, ``mean``, ``var``, ``std``, ``min``, ``max``, ``median``,
+        ``quantile``, ``skew``, ``kurtosis``, ``mad``, ``count``, ``product``,
+        or ``tsrank``.
+    min_periods : int
+        Minimum number of finite values. Below that the result is NaN. Variance
+        still needs two values, skewness three, and kurtosis four, even when
+        this number is smaller.
+    q : float, optional
+        Quantile fraction in ``[0, 1]`` when ``how`` is ``quantile``. Default is 0.5.
+
+    Returns
+    -------
+    ndarray of shape (T - w + 1, N)
+        The reduction. A window with no missing values matches the strict kernel
+        of the same name bit for bit.
+
+    Raises
+    ------
+    ValueError
+        If ``how`` is not one of the reductions above.
+    """
+    if how == "sum":
+        acc, count = _sum_and_count(x, w)
+        return _blend(wsum(x, w), acc, count, min_periods)
+    if how == "mean":
+        acc, count = _sum_and_count(x, w)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            relaxed = acc / count
+        return _blend(wmean(x, w), relaxed, count, min_periods)
+    if how in {"var", "std"}:
+        s2, _, _, count = _centered_powers(x, w)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            relaxed = s2 / (count - 1.0)
+        relaxed[count < 2] = np.nan
+        out = _blend(wvar(x, w), relaxed, count, min_periods)
+        return np.sqrt(out) if how == "std" else out
+    if how in {"min", "max"}:
+        views = _views(x, w)
+        fill = np.inf if how == "min" else -np.inf
+        acc = np.where(np.isnan(views[0]), fill, views[0])
+        count = (~np.isnan(views[0])).astype(F64)
+        ufunc = np.minimum if how == "min" else np.maximum
+        for k in range(1, w):
+            here = ~np.isnan(views[k])
+            acc = ufunc(acc, np.where(here, views[k], fill))
+            count = count + here
+        strict = wmin(x, w) if how == "min" else wmax(x, w)
+        return _blend(strict, acc, count, min_periods)
+    if how in {"median", "quantile", "mad"}:
+        stacked = np.stack(_views(x, w), axis=-1)
+        count = np.sum(~np.isnan(stacked), axis=-1).astype(F64)
+
+        def _median(block: np.ndarray) -> np.ndarray:
+            return _nan_reduce(block, lambda a: np.nanmedian(a, axis=-1))
+
+        if how == "median":
+            relaxed = _median(stacked)
+            strict = wmedian(x, w)
+        elif how == "quantile":
+            relaxed = _nan_reduce(stacked, lambda a: np.nanquantile(a, q, axis=-1, method="linear"))
+            strict = wquantile(x, w, q)
+        else:
+            med = _median(stacked)
+            dev = np.abs(stacked - med[..., None])
+            relaxed = _median(dev)
+            strict = wmad(x, w)
+        return _blend(strict, relaxed, count, min_periods)
+    if how == "count":
+        _, count = _sum_and_count(x, w)
+        return _blend(wcount(x, w), count, count, min_periods)
+    if how == "product":
+        views = _views(x, w)
+        acc = np.where(np.isnan(views[0]), 1.0, views[0])
+        count = (~np.isnan(views[0])).astype(F64)
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            for k in range(1, w):
+                here = ~np.isnan(views[k])
+                acc = acc * np.where(here, views[k], 1.0)
+                count = count + here
+        return _blend(wprod(x, w), acc, count, min_periods)
+    if how == "tsrank":
+        views = _views(x, w)
+        last = views[-1]
+        cnt = np.zeros(last.shape, dtype=F64)
+        count = np.zeros(last.shape, dtype=F64)
+        for k in range(w):
+            here = ~np.isnan(views[k])
+            cnt = cnt + (here & (views[k] <= last))
+            count = count + here
+        with np.errstate(invalid="ignore", divide="ignore"):
+            relaxed = cnt / count
+        relaxed[np.isnan(last)] = np.nan
+        return _blend(wtsrank(x, w), relaxed, count, min_periods)
+    if how == "skew":
+        s2, s3, _, count = _centered_powers(x, w)
+        relaxed = _skew_array(s2, s3, count)
+        return _blend(wskew(x, w), relaxed, count, min_periods)
+    if how == "kurtosis":
+        s2, _, s4, count = _centered_powers(x, w)
+        relaxed = _kurtosis_array(s2, s4, count)
+        return _blend(wkurtosis(x, w), relaxed, count, min_periods)
+    raise ValueError(f"unknown rolling reduction {how!r}")
+
+
+def _pairwise_powers(
+    a: np.ndarray, b: np.ndarray, w: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return centered sums on rows where both series are finite."""
+    va, vb = _views(a, w), _views(b, w)
+    pair = ~np.isnan(va[0]) & ~np.isnan(vb[0])
+    sa = np.where(pair, va[0], 0.0)
+    sb = np.where(pair, vb[0], 0.0)
+    count = pair.astype(F64)
+    for k in range(1, w):
+        here = ~np.isnan(va[k]) & ~np.isnan(vb[k])
+        sa = sa + np.where(here, va[k], 0.0)
+        sb = sb + np.where(here, vb[k], 0.0)
+        count = count + here
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        ma, mb = sa / count, sb / count
+        da = np.where(pair, va[0] - ma, 0.0)
+        db = np.where(pair, vb[0] - mb, 0.0)
+        ssa = da * da
+        ssb = db * db
+        prod = da * db
+        for k in range(1, w):
+            here = ~np.isnan(va[k]) & ~np.isnan(vb[k])
+            da = np.where(here, va[k] - ma, 0.0)
+            db = np.where(here, vb[k] - mb, 0.0)
+            ssa = ssa + da * da
+            ssb = ssb + db * db
+            prod = prod + da * db
+    return ssa, ssb, prod, count
+
+
+def wapply2(a: np.ndarray, b: np.ndarray, w: int, how: str, min_periods: int) -> np.ndarray:
+    """Compute rolling covariance, correlation, or beta on pairwise-complete rows.
+
+    Parameters
+    ----------
+    a, b : ndarray of shape (T, N)
+        Paired inputs. A row counts only when both values are finite.
+    w : int
+        Window length in bars.
+    how : str
+        ``cov``, ``corr``, or ``beta``. Beta is ``cov(a, b) / var(b)`` on those pairs.
+    min_periods : int
+        Minimum number of finite pairs. Covariance, correlation, and beta also
+        need two pairs.
+
+    Returns
+    -------
+    ndarray of shape (T - w + 1, N)
+        The reduction. A window with no missing value in either series matches
+        the strict kernel bit for bit.
+
+    Raises
+    ------
+    ValueError
+        If ``how`` is not ``cov``, ``corr``, or ``beta``.
+    """
+    ssa, ssb, prod, count = _pairwise_powers(a, b, w)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        if how == "cov":
+            strict = wcov(a, b, w)
+            relaxed = prod / (count - 1.0)
+        elif how == "corr":
+            strict = wcorr(a, b, w)
+            relaxed = prod / np.sqrt(ssa * ssb)
+        elif how == "beta":
+            strict = wcov(a, b, w) / wvar(b, w)
+            relaxed = prod / ssb
+        else:
+            raise ValueError(f"unknown paired reduction {how!r}")
+    relaxed[count < 2] = np.nan
+    return _blend(strict, relaxed, count, min_periods)
+
+
 # ------------------------------------------------------------------ cross-sectional
 def _valid_groups(v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | None):
     valid = ~np.isnan(v)
@@ -671,10 +944,61 @@ def _valid_groups(v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | N
     return valid, g
 
 
-def cs_rank(
-    v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | None, ascending: bool = True
+_RANK_METHODS = frozenset({"ordinal", "average", "min", "max", "dense"})
+
+
+def _cs_rank_tied(
+    v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | None, ascending: bool, method: str
 ) -> np.ndarray:
-    """Ordinal rank within each group.
+    """Rank methods that give tied values the same rank.
+
+    ``average`` is the mean of the ordinal ranks the tie would have occupied.
+    ``min`` is the first of those, ``max`` the last. ``dense`` numbers the
+    distinct values 1, 2, 3, ... inside the group. Ties are exact equality.
+    """
+    if method not in _RANK_METHODS or method == "ordinal":
+        raise ValueError("rank method must be 'ordinal', 'average', 'min', 'max', or 'dense'")
+    out = np.full(v.shape[0], np.nan, dtype=F64)
+    valid, g = _valid_groups(v, mask, groups)
+    idx = np.flatnonzero(valid)
+    if idx.size == 0:
+        return out
+    vals = v[idx] if ascending else -v[idx]
+    gi = g[idx]
+    order = np.lexsort((idx, vals, gi))
+    sg = gi[order]
+    sv = vals[order]
+    pos = np.arange(order.size)
+    g_starts = np.r_[0, np.flatnonzero(sg[1:] != sg[:-1]) + 1]
+    g_first = np.repeat(g_starts, np.diff(np.r_[g_starts, order.size]))
+    ordinal = (pos - g_first + 1).astype(F64)
+    same = np.zeros(order.size, dtype=bool)
+    if order.size > 1:
+        same[1:] = (sg[1:] == sg[:-1]) & (sv[1:] == sv[:-1])
+    tie_starts = np.flatnonzero(~same)
+    tie_len = np.diff(np.r_[tie_starts, order.size])
+    if method == "min":
+        tied = np.repeat(ordinal[tie_starts], tie_len)
+    elif method == "max":
+        tied = np.repeat(ordinal[tie_starts] + (tie_len - 1), tie_len)
+    elif method == "average":
+        tied = np.repeat(ordinal[tie_starts] + (tie_len - 1) / 2.0, tie_len)
+    else:
+        run = np.cumsum(~same)
+        base = np.repeat(run[g_starts] - 1, np.diff(np.r_[g_starts, order.size]))
+        tied = (run - base).astype(F64)
+    out[idx[order]] = tied
+    return out
+
+
+def cs_rank(
+    v: np.ndarray,
+    mask: np.ndarray | None,
+    groups: np.ndarray | None,
+    ascending: bool = True,
+    method: str = "ordinal",
+) -> np.ndarray:
+    """Rank within each group.
 
     Parameters
     ----------
@@ -687,13 +1011,25 @@ def cs_rank(
         not ranked.
     ascending : bool, optional
         ``True`` gives rank 1 to the smallest value. Default is ``True``.
+    method : str, optional
+        ``ordinal`` (default) gives tied values distinct ranks and breaks the
+        tie by column order, earlier column first. ``average``, ``min``, and
+        ``max`` assign every tied value the mean, lowest, or highest of the
+        ordinal ranks that tie would have occupied. ``dense`` ranks distinct
+        values 1, 2, 3, ... with no gaps.
 
     Returns
     -------
     ndarray of shape (N,)
-        Ranks ``1 .. k`` inside each group, as float. Ties keep asset order
-        (the earlier column wins the lower rank). Invalid entries are NaN.
+        Ranks inside each group, as float. Invalid entries are NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``method`` is not one of the five names.
     """
+    if method != "ordinal":
+        return _cs_rank_tied(v, mask, groups, ascending, method)
     out = np.full(v.shape[0], np.nan)
     valid, g = _valid_groups(v, mask, groups)
     idx = np.flatnonzero(valid)
@@ -707,6 +1043,147 @@ def cs_rank(
     starts = np.r_[0, np.flatnonzero(sg[1:] != sg[:-1]) + 1]
     first = np.repeat(starts, np.diff(np.r_[starts, order.size]))
     out[idx[order]] = (pos - first + 1).astype(F64)
+    return out
+
+
+def _ordinal_ranks(
+    v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Ascending ordinal ranks and the group count, NaN where the asset is left out."""
+    ranks = cs_rank(v, mask, groups, True)
+    counts = np.full(v.shape[0], np.nan, dtype=F64)
+    valid = ~np.isnan(ranks)
+    if not valid.any():
+        return ranks, counts
+    if groups is None:
+        counts[valid] = np.nanmax(ranks)
+        return ranks, counts
+    g = groups.astype(np.int64, copy=False)
+    idx = np.flatnonzero(valid)
+    codes = g[idx]
+    order = np.argsort(codes, kind="mergesort")
+    idx = idx[order]
+    ordered = ranks[idx]
+    if codes.size == 1 or np.all(codes[order] == codes[order][0]):
+        counts[idx] = ordered.max()
+        return ranks, counts
+    sorted_codes = codes[order]
+    starts = np.r_[0, np.flatnonzero(sorted_codes[1:] != sorted_codes[:-1]) + 1]
+    lengths = np.diff(np.r_[starts, sorted_codes.size])
+    counts[idx] = np.repeat(np.maximum.reduceat(ordered, starts), lengths)
+    return ranks, counts
+
+
+def cs_winsorize(
+    v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | None, lower: float, upper: float
+) -> np.ndarray:
+    """Clip each asset to its group's quantiles.
+
+    Parameters
+    ----------
+    v : ndarray of shape (N,)
+        One cross-section.
+    mask : ndarray of bool, shape (N,), or None
+        Positions that enter the quantiles and receive a clipped value.
+    groups : ndarray of int, shape (N,), or None
+        Group codes. ``None`` is one group. Codes below 0 are missing.
+    lower, upper : float
+        Quantile fractions in ``[0, 1]``, ``lower <= upper``. Linear
+        interpolation, the same rule as :func:`cs_quantile`.
+
+    Returns
+    -------
+    ndarray of shape (N,)
+        Values clipped to ``[quantile(lower), quantile(upper)]``. Assets that
+        did not enter the group are NaN.
+    """
+    out = np.full(v.shape[0], np.nan, dtype=F64)
+    valid, g = _valid_groups(v, mask, groups)
+    if not valid.any():
+        return out
+    idx = np.flatnonzero(valid)
+    codes = g[idx]
+    order = np.argsort(codes, kind="mergesort")
+    codes = codes[order]
+    idx = idx[order]
+    vals = np.asarray(v[idx], dtype=F64)
+    if codes.size == 1 or np.all(codes == codes[0]):
+        slices = [(0, codes.size)]
+    else:
+        starts = np.r_[0, np.flatnonzero(codes[1:] != codes[:-1]) + 1]
+        slices = list(zip(starts, np.r_[starts[1:], codes.size], strict=True))
+    for a, b in slices:
+        block = vals[a:b]
+        lo = float(np.quantile(block, lower, method="linear"))
+        hi = float(np.quantile(block, upper, method="linear"))
+        out[idx[a:b]] = np.clip(block, lo, hi)
+    return out
+
+
+def cs_quantile_labels(
+    v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | None, n: int
+) -> np.ndarray:
+    """Equal-count buckets ``0 .. n - 1``, lowest values in bucket 0.
+
+    Parameters
+    ----------
+    v : ndarray of shape (N,)
+        One cross-section.
+    mask : ndarray of bool, shape (N,), or None
+        Positions that are labeled.
+    groups : ndarray of int, shape (N,), or None
+        Group codes. ``None`` is one group. Codes below 0 are missing.
+    n : int
+        Number of buckets. A group smaller than ``n`` leaves some codes unused.
+
+    Returns
+    -------
+    ndarray of int64, shape (N,)
+        Bucket of each asset. The cut is ``(ordinal_rank - 1) * n // count``,
+        so ties follow ordinal rank (earlier column, lower bucket). Assets
+        that did not enter the group are ``-1``.
+    """
+    out = np.full(v.shape[0], -1, dtype=np.int64)
+    ranks, counts = _ordinal_ranks(v, mask, groups)
+    valid = ~np.isnan(ranks)
+    if not valid.any():
+        return out
+    r = ranks[valid].astype(np.int64)
+    c = counts[valid].astype(np.int64)
+    out[valid] = (r - 1) * np.int64(n) // c
+    return out
+
+
+def cs_percentile_between(
+    v: np.ndarray, mask: np.ndarray | None, groups: np.ndarray | None, lo: float, hi: float
+) -> np.ndarray:
+    """Whether each asset's percentile rank sits in ``[lo, hi]``.
+
+    Parameters
+    ----------
+    v : ndarray of shape (N,)
+        One cross-section.
+    mask : ndarray of bool, shape (N,), or None
+        Positions that are ranked. A masked asset is False.
+    groups : ndarray of int, shape (N,), or None
+        Group codes. ``None`` is one group. Codes below 0 are missing.
+    lo, hi : float
+        Inclusive bounds on the percentile. The percentile is the ascending
+        ordinal rank divided by the group count, so the smallest asset is
+        ``1 / count`` and the largest is 1.
+
+    Returns
+    -------
+    ndarray of bool, shape (N,)
+        True when the asset was ranked and ``lo <= rank / count <= hi``.
+    """
+    out = np.zeros(v.shape[0], dtype=np.bool_)
+    ranks, counts = _ordinal_ranks(v, mask, groups)
+    valid = ~np.isnan(ranks)
+    if not valid.any():
+        return out
+    pct = ranks[valid] / counts[valid]
+    out[valid] = (pct >= lo) & (pct <= hi)
     return out
 
 
