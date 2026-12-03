@@ -18,6 +18,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run pytest
+      - run: uv run python examples/factors.py
+      - run: uv run python examples/bars.py
       - run: uv run python examples/quickstart.py
 
   lint:

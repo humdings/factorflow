@@ -1,7 +1,11 @@
-"""Self-contained factorflow quickstart on synthetic data.
+"""Longer factorflow example: a custom factor, live revise/seal, and calendars.
 
-No market feed and no saved fixtures: prices are a seeded random walk, and the
-clock comes from ``BarGrid``. Run from a checkout with the package installed:
+The short listings are ``examples/factors.py`` and ``examples/bars.py``. This
+script is the walk that used to fill the README. Prices are a seeded random
+walk, and the clock comes from ``BarGrid``. It scores a sector-relative return
+with a custom high-low range factor, checks that the sealed live row matches
+batch, then builds volume bars, clock bars, and an NYSE minute calendar. No
+data files. Run from a checkout with the package installed:
 
     python examples/quickstart.py
 """

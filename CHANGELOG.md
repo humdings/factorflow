@@ -22,6 +22,7 @@ Public release of the engine. Tag `v0.1.0` when publishing. Until 1.0, names and
 - `factorflow.sim`: a seeded synthetic market, replay against the batch engine, and validation helpers.
 - README, contributing guide, NumPy-style docstrings, and an API reference (`mkdocs` / `mkdocstrings`).
 - `examples/quickstart.py` on synthetic data.
+- `examples/factors.py` and `examples/bars.py`, the short README listings. The longer walk stays in `examples/quickstart.py`.
 - `pip install .` extras for `dev`, `notebook`, and `docs`, alongside the uv dependency groups.
 - GitHub Actions: tests on Python 3.11–3.13 (Ubuntu and macOS), a Nix check, a Pages docs deploy, and a PyPI publish workflow that uses trusted publishing.
 

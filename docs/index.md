@@ -6,7 +6,7 @@ and the sealed rows agree.
 
 ![10-bar return on synthetic minute bars, including the open bar revising.](img/quickstart-return.png)
 
-Install and a worked example are in the repository [README](https://github.com/humdings/factorflow/blob/main/README.md).
+Install and the worked examples are in the repository [README](https://github.com/humdings/factorflow/blob/main/README.md).
 This site is the API reference generated from the NumPy-style docstrings.
 
 - [Bars and time](BARS.md) covers clock bars, event bars, and as-of sampling.
