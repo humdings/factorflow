@@ -120,6 +120,8 @@ def _canonical(t: Term, memo: dict[int, Term], table: dict[tuple, Term]) -> Term
             if hasattr(t, "operands"):
                 rep = dict(zip([id(x) for x in t.inputs], new_inputs, strict=True))
                 clone.operands = tuple(rep.get(id(o), o) for o in t.operands)  # type: ignore[attr-defined]
+            # The copied hash was computed from the previous inputs.
+            clone.__dict__.pop("_hash", None)
             t = clone
         key = t._key()
     out = table.setdefault(key, t)

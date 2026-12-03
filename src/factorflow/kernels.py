@@ -5,8 +5,7 @@ Every time-series kernel is written **once**, as a function of a block of input 
 valid output rows. The batch executor calls it on the whole history, and the live
 executor calls it on exactly ``W`` rows (the sealed tail plus the open row). Both run
 the *same* sequence of elementwise IEEE operations (fixed left-to-right accumulation
-over the window, no pairwise or BLAS reductions), so a row computed live is bit-for-bit
-identical to the same row in batch.
+over the window), so a row computed live is bit-for-bit identical to the same row in batch.
 
 Cross-sectional kernels take one row ``(n,)`` and are applied row by row in batch, so the
 same argument holds.
@@ -109,11 +108,16 @@ def wvar(x: np.ndarray, w: int, ddof: int = 1) -> np.ndarray:
     v = _views(x, w)
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         m = wsum(x, w) / w
-        d = v[0] - m
-        ss = d * d
+        # Square in place. Subtract-then-multiply is the same pair of operations
+        # as ``(view - mean) ** 2``, added oldest to newest.
+        ss = np.empty_like(m)
+        tmp = np.empty_like(m)
+        np.subtract(v[0], m, out=ss)
+        np.multiply(ss, ss, out=ss)
         for k in range(1, w):
-            d = v[k] - m
-            ss += d * d
+            np.subtract(v[k], m, out=tmp)
+            np.multiply(tmp, tmp, out=tmp)
+            ss += tmp
         return ss / (w - ddof) if w - ddof > 0 else np.full_like(ss, np.nan)
 
 
@@ -232,9 +236,17 @@ def wcov(a: np.ndarray, b: np.ndarray, w: int, ddof: int = 1) -> np.ndarray:
     va, vb = _views(a, w), _views(b, w)
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         ma, mb = wsum(a, w) / w, wsum(b, w) / w
-        acc = (va[0] - ma) * (vb[0] - mb)
+        acc = np.empty_like(ma)
+        ta = np.empty_like(ma)
+        tb = np.empty_like(ma)
+        np.subtract(va[0], ma, out=acc)
+        np.subtract(vb[0], mb, out=tb)
+        np.multiply(acc, tb, out=acc)
         for k in range(1, w):
-            acc += (va[k] - ma) * (vb[k] - mb)
+            np.subtract(va[k], ma, out=ta)
+            np.subtract(vb[k], mb, out=tb)
+            np.multiply(ta, tb, out=ta)
+            acc += ta
         return acc / (w - ddof)
 
 

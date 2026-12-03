@@ -186,6 +186,157 @@ class BatchResult:
         return pl.DataFrame(data)
 
 
+def _check_chunk_rows(chunk_rows: int) -> int:
+    """Reject anything that is not a positive integer window of output rows."""
+    if isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int) or chunk_rows < 1:
+        raise ValueError("chunk_rows must be a positive integer")
+    return chunk_rows
+
+
+def _needed_spans(g: Graph, start: int, end: int) -> dict[Term, tuple[int, int]]:
+    """Return the output-row span of each node required for result rows ``[start, end)``.
+
+    A windowed node reads ``window - 1`` extra rows of each input. A recursive
+    node does not recompute rows before ``start``; those stay in the tail kept
+    from the previous chunk, so its inputs are not pulled back past ``start``.
+    """
+    need: dict[Term, tuple[int, int]] = {}
+    roots = list(g.outputs.values())
+    if g.screen is not None:
+        roots.append(g.screen)
+    for root in roots:
+        need[root] = (start, end)
+    for t in reversed(g.order):
+        span = need.get(t)
+        if span is None:
+            continue
+        ts, te = span
+        compute_from = max(ts, start) if t.recursive and start > 0 else ts
+        back = max(0, compute_from - (t.window - 1))
+        for inp in t.inputs:
+            prev = need.get(inp)
+            if prev is None:
+                need[inp] = (back, te)
+            else:
+                need[inp] = (min(prev[0], back), max(prev[1], te))
+    return need
+
+
+def _window_block(arr: np.ndarray, arr_start: int, ts: int, te: int, w: int, missing) -> np.ndarray:
+    """Return the rows ``compute`` needs for output rows ``[ts, te)``.
+
+    The block has length ``te - ts + w - 1``. Rows before the series starts are
+    ``missing``, which is the same warmup pad a full-history run prepends.
+    """
+    a = ts - (w - 1)
+    if a >= 0:
+        return arr[a - arr_start : te - arr_start]
+    pad_n = -a
+    body = arr[: te - arr_start]
+    pad = np.full((pad_n, arr.shape[1]), missing, dtype=arr.dtype)
+    return np.concatenate([pad, body], axis=0)
+
+
+def _input_slice(panel: Panel, t: Term, start: int, end: int) -> np.ndarray:
+    """Read rows ``[start, end)`` of an input column, contiguous and in the term's dtype."""
+    name = t.name  # type: ignore[attr-defined]
+    if name not in panel.columns:
+        raise KeyError(f"panel has no column {name!r} (needed by the pipeline)")
+    return np.ascontiguousarray(panel.columns[name][start:end], dtype=t.dtype)
+
+
+def _tail(arr: np.ndarray, arr_start: int, end: int, keep: int) -> tuple[int, np.ndarray]:
+    """Keep the last ``keep`` rows of a span that ends at ``end``."""
+    if keep <= 0:
+        return end, arr[:0]
+    tail_start = max(arr_start, end - keep)
+    return tail_start, np.array(arr[tail_start - arr_start :], copy=True)
+
+
+def _run_chunked(g: Graph, panel: Panel, chunk_rows: int) -> BatchResult:
+    """Evaluate ``g`` in slices of ``chunk_rows`` output rows.
+
+    Named outputs and the screen are still full ``(T, N)`` arrays, and they
+    match a single-pass run bit for bit. Every other node is kept only as the
+    trailing rows a live warm-up would read (``lookback`` rows, at least one
+    when the panel is not empty). Recursive terms carry their state across
+    chunks. Stateless terms recompute the overlap each chunk from the inputs.
+    """
+    t_rows = len(panel.times)
+    n = len(panel.assets)
+    retain = set(g.outputs.values())
+    if g.screen is not None:
+        retain.add(g.screen)
+    full = {t: np.empty((t_rows, n), dtype=t.dtype) for t in retain}
+    prev: dict[Term, np.ndarray | None] = {t: None for t in g.order if t.recursive}
+    rec_tail: dict[Term, tuple[int, np.ndarray]] = {}
+    last_produced: dict[Term, tuple[int, np.ndarray]] = {}
+
+    for start in range(0, t_rows, chunk_rows):
+        end = min(t_rows, start + chunk_rows)
+        need = _needed_spans(g, start, end)
+        produced: dict[Term, tuple[int, np.ndarray]] = {}
+        for t in g.order:
+            ts, te = need[t]
+            if isinstance(t, _Input):
+                produced[t] = (ts, _input_slice(panel, t, ts, te))
+                continue
+            if t.rowwise:
+                comp_s = max(ts, start) if t.recursive and start > 0 else ts
+                arr = np.empty((te - comp_s, n), dtype=t.dtype)
+                blocks = []
+                for inp in t.inputs:
+                    istart, iarr = produced[inp]
+                    blocks.append((istart, iarr))
+                p = prev.get(t)
+                for offset, r in enumerate(range(comp_s, te)):
+                    rows = [iarr[r - istart : r - istart + 1] for istart, iarr in blocks]
+                    got = t.compute_row(rows, p)
+                    if isinstance(got, tuple):
+                        row, p = got
+                    else:
+                        row = got
+                        p = row if t.recursive else None
+                    arr[offset] = row
+                if t.recursive:
+                    prev[t] = None if p is None else np.array(p, copy=True)
+                    held = rec_tail.get(t)
+                    if held is not None and held[0] < comp_s:
+                        exposed = np.concatenate([held[1], arr], axis=0)
+                        produced[t] = (held[0], exposed)
+                    else:
+                        produced[t] = (comp_s, arr)
+                    keep = g.lookback[t] - 1
+                    rec_tail[t] = _tail(produced[t][1], produced[t][0], te, max(keep, 1))
+                else:
+                    produced[t] = (comp_s, arr)
+            else:
+                blocks = []
+                for inp in t.inputs:
+                    istart, iarr = produced[inp]
+                    blocks.append(_window_block(iarr, istart, ts, te, t.window, inp.missing))
+                arr = np.asarray(t.compute(blocks), dtype=t.dtype)
+                produced[t] = (ts, arr)
+            if t in retain:
+                ps, parr = produced[t]
+                full[t][ps:te] = parr
+        last_produced = produced
+
+    nodes: dict[Term, np.ndarray] = {}
+    for t in g.order:
+        if t in retain:
+            nodes[t] = full[t]
+            continue
+        keep = max(g.lookback[t] - 1, 1 if t_rows else 0)
+        ps, parr = last_produced[t]
+        _origin, tail = _tail(parr, ps, t_rows, keep)
+        nodes[t] = tail
+    rec = {t: prev[t] for t in g.order if t.recursive}
+    outs = {k: full[v] for k, v in g.outputs.items()}
+    screen = full[g.screen] if g.screen is not None else None
+    return BatchResult(panel.times, panel.assets, outs, screen, nodes, rec)
+
+
 class BatchEngine:
     """Run a pipeline on a whole panel in one pass.
 
@@ -193,7 +344,7 @@ class BatchEngine:
     and evaluates nodes in height order.
     """
 
-    def run(self, pipeline: Pipeline | Graph, panel: Panel) -> BatchResult:
+    def run(self, pipeline: Pipeline | Graph, panel: Panel, *, chunk_rows: int | None = None) -> BatchResult:
         """Evaluate ``pipeline`` on every row of ``panel``.
 
         Parameters
@@ -203,6 +354,15 @@ class BatchEngine:
             :func:`~factorflow.graph.compile_pipeline`.
         panel : Panel
             Must contain every input column the pipeline reads.
+        chunk_rows : int or None, optional
+            When ``None`` (the default), every node is computed in one pass and
+            ``result.nodes`` holds the full ``(T, N)`` arrays. A positive integer
+            evaluates the history in slices of that many output rows so the
+            intermediate arrays stay bounded by the slice plus each window.
+            Named outputs and the screen are still the full arrays, and they
+            match the default run bit for bit. Other nodes in ``result.nodes``
+            are only the trailing rows. An empty panel ignores this and uses
+            the single pass.
 
         Returns
         -------
@@ -216,8 +376,12 @@ class BatchEngine:
             If a required column is absent.
         TypeError
             If a pipeline column is a bare constant. Raised while compiling.
+        ValueError
+            If ``chunk_rows`` is not a positive integer.
         """
         g = pipeline if isinstance(pipeline, Graph) else compile_pipeline(pipeline)
+        if chunk_rows is not None and len(panel.times) > 0:
+            return _run_chunked(g, panel, _check_chunk_rows(chunk_rows))
         vals: dict[Term, np.ndarray] = {}
         rec: dict[Term, np.ndarray | None] = {}
         for t in g.order:

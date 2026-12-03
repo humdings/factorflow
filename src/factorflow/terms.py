@@ -85,8 +85,16 @@ class Term:
         return (type(self).__name__, self.params, self.window, tuple(id(i) for i in self.inputs))
 
     def __hash__(self) -> int:
-        """Hash the structural key (class, params, window, input identities)."""
-        return hash(self._key())
+        """Hash the structural key (class, params, window, input identities).
+
+        The hash is cached on the instance. Terms are immutable, so this stays
+        valid. A common-subexpression clone that swaps inputs drops the cache.
+        """
+        cached = self.__dict__.get("_hash")
+        if cached is None:
+            cached = hash(self._key())
+            self.__dict__["_hash"] = cached
+        return cached
 
     def __eq__(self, other: object) -> bool:  # identity semantics; use .eq() for comparisons
         """Return whether ``other`` is this same node.

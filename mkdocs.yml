@@ -25,4 +25,5 @@ plugins:
 nav:
   - Overview: index.md
   - Bars: BARS.md
+  - Performance: PERFORMANCE.md
   - API reference: api.md

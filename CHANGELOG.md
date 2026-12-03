@@ -11,6 +11,7 @@ Public release of the engine. Tag `v0.1.0` when publishing. Until 1.0, names and
 
 ### Added
 
+- `BatchEngine.run(..., chunk_rows=)` evaluates a long history in slices. Named outputs stay the full arrays and match the default run bit for bit. Other nodes keep only the trailing rows a live warm-up reads. The default, `chunk_rows=None`, still stores every node for the whole history.
 - `Factor.winsorize(lower, upper)`, cross-sectional quantile clipping, with `mask` and `groupby`.
 - `Factor.clip(lo, hi)`, an elementwise clip. NaN stays missing.
 - `Factor.percentile_between(lo, hi)`, a filter on the ascending ordinal percentile.
@@ -32,6 +33,11 @@ Public release of the engine. Tag `v0.1.0` when publishing. Until 1.0, names and
 - `examples/factors.py` and `examples/bars.py`, the short README listings. The longer walk stays in `examples/quickstart.py`.
 - `pip install .` extras for `dev`, `notebook`, and `docs`, alongside the uv dependency groups.
 - GitHub Actions: tests on Python 3.11–3.13 (Ubuntu and macOS), a Nix check, a Pages docs deploy, and a PyPI publish workflow that uses trusted publishing.
+
+### Changed
+
+- Term hashes are cached. A common-subexpression clone drops the cache when it swaps inputs, so identical expressions still merge.
+- Rolling variance and covariance square and multiply in place. The arithmetic is still oldest-to-newest, and the results match the previous kernels bit for bit.
 
 ## [0.0.1] - 2026-11-02
 
